@@ -2,58 +2,68 @@
 
 English | [繁體中文](README.zh-TW.md)
 
-Google Drive integration plugin for Google Antigravity, providing secure, read-only access to Google Drive folders and files shared with a dedicated Google Cloud Service Account. Features smart document conversion (Google Docs to Markdown/plain text, Google Sheets to CSV tables), full-text search, and automated environment diagnostics.
+Zero-dependency Google Drive read-only integration plugin for Google Antigravity, powered by pure Node.js (`>= 18.0.0`). Access only the folders and Shared Drives explicitly shared with a Google Cloud Service Account, keeping all unshared private files strictly isolated. Includes automated GCP setup, single-email multi-computer key import, `PreToolUse` credential protection hooks, and smart exports (Google Docs to Markdown/plain text, Google Sheets to CSV, Google Slides to plain text).
 
-Comprehensive support across the three core platforms of Google Antigravity (AGY): Antigravity Command-Line Interface (CLI) (`agy`), Antigravity Integrated Development Environment (IDE), and Antigravity 2.0 Desktop Application.
+Works across all three Google Antigravity (AGY) platforms—Antigravity CLI (`agy`), Antigravity IDE, and Antigravity 2.0 Desktop—and can also be mounted as a standalone Model Context Protocol (MCP) server in Claude Desktop, Claude Code, Cursor, or Gemini CLI.
 
 ## Installation
 
-Install the plugin globally using the Antigravity Command-Line Interface (CLI):
+Prerequisites: **Node.js `>= 18.0.0`** (no `npm install` or build step required).
+
+Clone the repository and install the local directory with `agy`:
 
 ```bash
-agy plugin install https://github.com/AndyAWD/antigravity-google-drive
+git clone https://github.com/AndyAWD/antigravity-google-drive.git
+agy plugin install ./antigravity-google-drive
 ```
 
-Or symlink locally during development:
+Or symlink locally during development (macOS / Linux):
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
-ln -sfn /Users/a00911914/Project/antigravity-google-drive ~/.gemini/config/plugins/antigravity-google-drive
+ln -sfn "$PWD" ~/.gemini/config/plugins/antigravity-google-drive
 ```
 
 ## Key Features
 
-1. **Seamless Cross-Platform Compatibility**: Fully compatible with Antigravity CLI terminal, IDE sidebar chat, and Antigravity 2.0 Chat Canvas.
-2. **Strict Read-Only & Access Isolation**: Scoped strictly to folders explicitly shared with the service account email. No access to unshared private drive files.
-3. **Smart Format Conversion**: Automatically converts Google Docs into plain text/Markdown and Google Sheets into CSV format for immediate analysis.
-4. **Pre-flight Environment Diagnostics**: Automatically verifies the presence of `gcloud` CLI, offering automated setup or web console guidance.
-5. **Multi-Device & Multi-Account Support**: Repository is clean of secrets via `.gitignore`. Supports folders shared across multiple distinct Google accounts, seamlessly reusable across work and home machines.
+1. **Zero Runtime Dependencies**: Pure Node.js (`node:crypto` RS256 JWT + `fetch` + stdio JSON-RPC 2.0). Installs cleanly without `node_modules`.
+2. **Strict Read-Only & Folder Isolation**: Scoped exclusively to `drive.readonly` on folders or Shared Drives shared with your Service Account email.
+3. **One Email Across Multiple Computers**: Choose between creating a new `credentials.json` on the current machine (reusing the same `agy-drive-reader` Service Account) or importing an existing `credentials.json` into the standard persistent location.
+4. **Cross-AI Reusable**: Because credentials live outside the plugin root in a standard config directory, other local MCP-compatible AI tools (Claude, Cursor, Gemini CLI) can mount the exact same server entry and share the same Service Account permissions.
+5. **Credential Leak Guard (`hooks.json`)**: Blocks direct reads or terminal dumps of `credentials.json` and exposes `gdrive_auth_status` to inspect safe metadata (`clientEmail`, `projectId`, path) without ever touching `private_key`.
+6. **Smart Format Handling & Safety**: Supports Drive/Docs/Sheets/Slides URLs, pagination (`pageToken`), Shared Drives, 1-hop shortcuts, Google Docs to Markdown (`text/markdown` with `text/plain` fallback), Google Sheets to CSV (first sheet only), Google Slides to plain text, and blocks binary or >10 MB downloads.
+
+## Credential Storage & Multi-Device Sharing
+
+Service Account credentials are stored **outside** `${PLUGIN_ROOT}` so plugin updates never overwrite your keys:
+
+1. `GDRIVE_CREDENTIALS_PATH` environment variable (highest precedence)
+2. Standard cross-platform user config path:
+   - macOS / Linux: `~/.config/antigravity-google-drive/credentials.json` (`chmod 600`)
+   - Windows: `%APPDATA%\antigravity-google-drive\credentials.json`
+3. `${PLUGIN_DATA}/credentials.json` (Antigravity persistent plugin data directory)
+4. Legacy backwards-compatible paths: `~/.gemini/gdrive-service-account.json` and `<plugin-root>/credentials.json`
+
+To share with other local AI tools, add this MCP entry (replace `<SERVER_ENTRY_PATH>` with the `serverEntryPath` reported by `gdrive_auth_status`):
+
+```json
+{
+  "mcpServers": {
+    "google-drive": {
+      "command": "node",
+      "args": ["<SERVER_ENTRY_PATH>"]
+    }
+  }
+}
+```
 
 ## Plugin Management
 
-• List installed plugins:
-
-  ```bash
-  agy plugin list
-  ```
-
-• Enable this plugin:
-
-  ```bash
-  agy plugin enable antigravity-google-drive
-  ```
-
-• Disable this plugin:
-
-  ```bash
-  agy plugin disable antigravity-google-drive
-  ```
-
-• Uninstall this plugin:
-
-  ```bash
-  agy plugin uninstall antigravity-google-drive
-  ```
+- Validate plugin structure: `agy plugin validate --strict .`
+- List installed plugins: `agy plugin list`
+- Enable plugin: `agy plugin enable antigravity-google-drive`
+- Disable plugin: `agy plugin disable antigravity-google-drive`
+- Uninstall plugin: `agy plugin uninstall antigravity-google-drive`
 
 ## Directory Structure
 
@@ -66,35 +76,53 @@ antigravity-google-drive/
 ├── package.json
 ├── plugin.json
 ├── mcp_config.json
-├── credentials.json
+├── hooks.json
+├── assets/
+│   └── logo.svg
 ├── server/
-│   └── index.mjs
+│   ├── index.mjs
+│   ├── credentials.mjs
+│   └── drive-client.mjs
+├── scripts/
+│   ├── preflight.mjs
+│   ├── import-credentials.mjs
+│   └── guard-credentials.mjs
 ├── skills/
 │   └── agy-google-drive/
 │       └── SKILL.md
-└── rules/
-    └── AGENTS.md
+├── rules/
+│   └── AGENTS.md
+└── tests/
+    ├── mcp-and-drive.test.mjs
+    └── scripts-and-hooks.test.mjs
 ```
 
-## Commands and Skills
+## MCP Tools & Skill Workflow
 
-Once installed, trigger capabilities using natural language prompts or dedicated slash commands:
-
-### 1. Google Drive Assistant Skill
+Trigger the skill via natural language or:
 
 ```text
 /antigravity-google-drive:agy-google-drive
 ```
 
-- **When to Use**: When you need the assistant to browse, search, or read files, Google Docs, or spreadsheets in shared Google Drive folders, or when initially configuring Drive permissions and service accounts.
-- **How It Works**:
-  1. **Pre-flight Check**: Checks for `credentials.json`; if absent, inspects `gcloud` CLI availability and guides automated installation or manual GCP console steps.
-  2. **Model Context Protocol (MCP) Startup**: Spawns the lightweight local Node.js MCP server to expose drive tools over stdio.
-  3. **Folder Browsing & Search**: Calls `gdrive_list_folder` or `gdrive_search` to discover items and web view links.
-  4. **Content Reading & Export**: Calls `gdrive_read_file` to export Google Docs or text files to Markdown/plain text for chat comprehension.
-- **Parameters / Examples**:
-```text
-/antigravity-google-drive:agy-google-drive Search for DevFest folders in Google Drive
+### Setup Workflow
+1. **Status Check (`gdrive_auth_status` / `scripts/preflight.mjs`)**: Safely detects existing credentials without exposing `private_key`.
+2. **Single-Choice Setup**:
+   - **Option 1**: Create a new `credentials.json` on this computer via cross-platform `gcloud` preflight and idempotent Service Account reuse (keeps a single Service Account email across devices), or follow manual GCP Console steps.
+   - **Option 2**: Already have `credentials.json` — provide its path to validate and move it via `scripts/import-credentials.mjs` into the standard config directory (`0600`).
+3. **Share & Verify**: Share target Drive folders (or Shared Drives) with the Service Account email as Viewer, then verify live access via `gdrive_auth_status` (`verifyConnection: true`) and `gdrive_list_folder`.
+
+### Available MCP Tools (Server Key: `gd`)
+1. `gdrive_auth_status`: Check credential status, path, `clientEmail`, and optional live API connectivity.
+2. `gdrive_list_folder`: List files/subfolders (supports URLs, `pageToken`, and Shared Drives).
+3. `gdrive_search`: Safe keyword search (properly escaped) or `rawDriveQuery` with optional `folderId`, `mimeType`, and `pageToken`.
+4. `gdrive_read_file`: Read text/code files (<=10 MB) or export Docs (Markdown/plain), Sheets (CSV, first tab only), and Slides (plain text) with `offset` pagination and `webViewLink`.
+5. `gdrive_get_file_info`: Retrieve file/folder metadata including `parents`, `shortcutDetails`, and `webViewLink`.
+
+## Testing
+
+```bash
+npm test
 ```
 
 ## License
