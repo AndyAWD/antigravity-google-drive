@@ -1,17 +1,24 @@
 {
   "name": "antigravity-google-drive",
   "version": "0.1.0",
-  "description": "Antigravity plugin for Google Drive integration: search, browse, and read files from Google Drive folders shared with a Service Account.",
+  "description": "Zero-dependency Antigravity plugin for Google Drive read-only integration via Google Cloud Service Account.",
   "type": "module",
   "main": "server/index.mjs",
   "bin": {
     "antigravity-google-drive": "server/index.mjs"
   },
-  "scripts": {
-    "start": "node server/index.mjs"
+  "engines": {
+    "node": ">=18.0.0"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.6.1",
-    "googleapis": "^144.0.0"
+  "author": "AndyAWD",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AndyAWD/antigravity-google-drive.git"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "preflight": "node scripts/preflight.mjs",
+    "test": "node --test tests/*.test.mjs"
   }
 }

@@ -1,358 +1,397 @@
 #!/usr/bin/env node
 
 /**
- * Antigravity Google Drive MCP Server
+ * Antigravity Google Drive MCP Server (Zero-Dependency Pure Node.js)
  * Provides read-only access to Google Drive folders shared with a Service Account.
  */
 
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
-import { fileURLToPath } from 'url';
-import { google } from 'googleapis';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getSafeCredentialStatus } from './credentials.mjs';
+import { DriveClient } from './drive-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const pluginDir = path.resolve(__dirname, '..');
 
-/**
- * Resolve the service account credentials path
- */
-function getCredentialsPath() {
-  if (process.env.GDRIVE_CREDENTIALS_PATH && fs.existsSync(process.env.GDRIVE_CREDENTIALS_PATH)) {
-    return process.env.GDRIVE_CREDENTIALS_PATH;
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'));
+    return pkg.version || '0.1.0';
+  } catch {
+    return '0.1.0';
   }
-  const localPluginKey = path.join(pluginDir, 'credentials.json');
-  if (fs.existsSync(localPluginKey)) {
-    return localPluginKey;
-  }
-  const homeFallbackKey = path.join(os.homedir(), '.gemini', 'gdrive-service-account.json');
-  if (fs.existsSync(homeFallbackKey)) {
-    return homeFallbackKey;
-  }
-  return null;
 }
 
-/**
- * Initialize Google Drive API client
- */
-function getDriveClient() {
-  const credPath = getCredentialsPath();
-  if (!credPath) {
-    throw new Error(
-      `[antigravity-google-drive] 找不到服務帳戶金鑰。請確認已將 credentials.json 放入外掛程式目錄 (${path.join(pluginDir, 'credentials.json')}) 或設定 GDRIVE_CREDENTIALS_PATH 環境變數。`
-    );
+export function isDirectExecution(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    const entryPath = fs.realpathSync(process.argv[1]);
+    const selfPath = fs.realpathSync(fileURLToPath(metaUrl));
+    return entryPath === selfPath || pathToFileURL(entryPath).href === metaUrl;
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
   }
-
-  const auth = new google.auth.GoogleAuth({
-    keyFile: credPath,
-    scopes: ['https://www.googleapis.com/auth/drive.readonly'],
-  });
-
-  return google.drive({ version: 'v3', auth });
 }
 
-// Create MCP Server instance
-const server = new Server(
+export const TOOL_DEFINITIONS = [
   {
-    name: 'antigravity-google-drive',
-    version: '0.1.0',
+    name: 'gdrive_auth_status',
+    description:
+      '安全檢查本機服務帳戶金鑰狀態、檔案路徑與服務帳戶電子郵件（絕不回傳 private_key），並可選驗證 Google Drive API 連線是否正常。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        verifyConnection: {
+          type: 'boolean',
+          description: '是否實際向 Google Drive API 發送最小驗證請求以確認金鑰有效（預設 false）。',
+          default: false,
+        },
+      },
+    },
   },
   {
-    capabilities: {
-      tools: {},
+    name: 'gdrive_list_folder',
+    description:
+      '列出 Google 雲端硬碟指定資料夾內的檔案與子資料夾清單（支援網址自動擷取 ID、分頁與共用雲端硬碟）。若不傳入 folderId，則列出已共用給服務帳戶的根項目與共用雲端硬碟。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        folderId: {
+          type: 'string',
+          description: 'Google 雲端硬碟資料夾 ID 或資料夾網址；留空則列出根項目與共用雲端硬碟。',
+        },
+        pageSize: {
+          type: 'number',
+          description: '單次取得的項目數量上限（1 至 100，預設 50）。',
+          default: 50,
+        },
+        pageToken: {
+          type: 'string',
+          description: '分頁權杖，用於接續讀取下一頁結果。',
+        },
+        includeSharedDrives: {
+          type: 'boolean',
+          description: '查詢根目錄時是否一併列出已加入的共用雲端硬碟（預設 true）。',
+          default: true,
+        },
+      },
     },
+  },
+  {
+    name: 'gdrive_search',
+    description:
+      '在 Google 雲端硬碟共用範圍內搜尋檔案（預設為安全關鍵字搜尋，支援特殊字元跳脫與分頁；亦可指定 rawDriveQuery 使用原生查詢語法）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: '搜尋關鍵字（例如 "v=2" 或 "O\'Reilly"）；若 rawDriveQuery 為 true 則為 Drive q 查詢語法。',
+        },
+        rawDriveQuery: {
+          type: 'boolean',
+          description: '是否將 query 視為 Google Drive 原生 q 查詢語法（預設 false，使用安全關鍵字模式）。',
+          default: false,
+        },
+        folderId: {
+          type: 'string',
+          description: '可選：僅搜尋特定資料夾 ID 或網址下的直接子項目。',
+        },
+        mimeType: {
+          type: 'string',
+          description: '可選：限定搜尋特定 MIME 類型（例如 application/vnd.google-apps.document）。',
+        },
+        pageSize: {
+          type: 'number',
+          description: '單次傳回的最大檔案數量（1 至 100，預設 20）。',
+          default: 20,
+        },
+        pageToken: {
+          type: 'string',
+          description: '分頁權杖，用於接續讀取下一頁搜尋結果。',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'gdrive_read_file',
+    description:
+      '讀取 Google 雲端硬碟檔案內容（支援網址、捷徑解析、分段續讀）。自動將 Google Docs 匯出為 Markdown（或純文字）、Sheets 匯出為 CSV（僅第一個工作表）、Slides 匯出為純文字，並阻擋二進位與超大型檔案。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileId: {
+          type: 'string',
+          description: '要讀取的 Google 雲端硬碟檔案 ID 或網址。',
+        },
+        maxChars: {
+          type: 'number',
+          description: '單次返回內容的字元上限（100 至 200000，預設 50000）。',
+          default: 50000,
+        },
+        offset: {
+          type: 'number',
+          description: '字元起始位移量，用於內容截斷後接續讀取（預設 0）。',
+          default: 0,
+        },
+        docsFormat: {
+          type: 'string',
+          enum: ['markdown', 'plain'],
+          description: 'Google Docs 匯出格式：markdown（預設）或 plain。',
+          default: 'markdown',
+        },
+      },
+      required: ['fileId'],
+    },
+  },
+  {
+    name: 'gdrive_get_file_info',
+    description:
+      '取得 Google 雲端硬碟特定檔案或資料夾的詳細後設資料（名稱、大小、類型、上層目錄、捷徑目標、建立/修改時間、網頁檢視連結等）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileId: {
+          type: 'string',
+          description: '檔案或資料夾 ID 或網址。',
+        },
+      },
+      required: ['fileId'],
+    },
+  },
+];
+
+function formatReadFileOutput(result) {
+  const headerLines = [
+    `[Google Drive 檔案: ${result.name} (${result.mimeType})]`,
+    `匯出格式: ${result.exportedAs} | 總字元數: ${result.totalChars} | 本次區間: ${result.offset}..${result.offset + result.returnedChars}`,
+  ];
+  if (result.webViewLink) {
+    headerLines.push(`網頁連結: ${result.webViewLink}`);
   }
-);
+  if (result.notes?.length) {
+    headerLines.push(`附註: ${result.notes.join(' ')}`);
+  }
 
-// Register Tool List
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
-    tools: [
-      {
-        name: 'gdrive_list_folder',
-        description:
-          '列出 Google 雲端硬碟指定資料夾內的檔案與子資料夾清單。若不傳入 folderId，則預設列出所有已共用給服務帳戶的項目。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            folderId: {
-              type: 'string',
-              description: '要瀏覽的 Google 雲端硬碟資料夾 ID。若未提供，則列出共用給該服務帳戶的根項目。',
-            },
-            pageSize: {
-              type: 'number',
-              description: '單次取得的檔案上限數量（預設 50，最大 100）。',
-              default: 50,
-            },
-          },
-        },
-      },
-      {
-        name: 'gdrive_search',
-        description:
-          '在 Google 雲端硬碟共用檔案中依檔名關鍵字或 Google Drive 搜尋語法搜尋檔案。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            query: {
-              type: 'string',
-              description: '搜尋關鍵字或查詢語法（例如：檔名關鍵字 "report" 或語法 "name contains \'report\' and mimeType = \'application/pdf\'"）。',
-            },
-            pageSize: {
-              type: 'number',
-              description: '返回的最大檔案數量（預設 20）。',
-              default: 20,
-            },
-          },
-          required: ['query'],
-        },
-      },
-      {
-        name: 'gdrive_read_file',
-        description:
-          '讀取 Google 雲端硬碟檔案內容。支援純文字、Markdown、程式碼檔案，並會自動將 Google 文件（Docs）匯出為純文字、試算表（Sheets）匯出為 CSV 格式。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            fileId: {
-              type: 'string',
-              description: '要讀取的 Google 雲端硬碟檔案 ID。',
-            },
-            maxChars: {
-              type: 'number',
-              description: '返回內容的字元上限（預設 50000 字元）。',
-              default: 50000,
-            },
-          },
-          required: ['fileId'],
-        },
-      },
-      {
-        name: 'gdrive_get_file_info',
-        description:
-          '取得 Google 雲端硬碟特定檔案或資料夾的詳細後設資料（名稱、大小、類型、建立/修改時間、網頁檢視連結等）。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            fileId: {
-              type: 'string',
-              description: '檔案或資料夾 ID。',
-            },
-          },
-          required: ['fileId'],
-        },
-      },
-    ],
-  };
-});
+  let body = result.content;
+  if (result.isTruncated) {
+    const linkInfo = result.webViewLink ? ` 完整檢視：${result.webViewLink}` : '';
+    body += `\n\n... [內容已截斷，共 ${result.totalChars} 字元；可使用 offset: ${result.nextOffset} 接續讀取。${linkInfo}]`;
+  }
 
-// Handle Tool Calls
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+  return `${headerLines.join('\n')}\n\n${body}`;
+}
 
-  try {
-    const drive = getDriveClient();
+export class GoogleDriveMcpHandler {
+  constructor({
+    driveClient = new DriveClient(),
+    statusGetter = () => getSafeCredentialStatus({ pluginDir }),
+    version = readPackageVersion(),
+  } = {}) {
+    this.driveClient = driveClient;
+    this.statusGetter = statusGetter;
+    this.version = version;
+  }
+
+  async callTool(name, args = {}) {
+    if (name === 'gdrive_auth_status') {
+      const status = this.statusGetter();
+      if (args?.verifyConnection === true && status.configured && status.validFormat) {
+        try {
+          const connection = await this.driveClient.verifyConnection();
+          return { ...status, connection };
+        } catch (err) {
+          return {
+            ...status,
+            connection: {
+              ok: false,
+              error: err?.message || String(err),
+            },
+          };
+        }
+      }
+      return status;
+    }
 
     if (name === 'gdrive_list_folder') {
-      const folderId = args?.folderId;
-      const pageSize = Math.min(Number(args?.pageSize) || 50, 100);
-
-      let q = 'trashed = false';
-      if (folderId) {
-        q += ` and '${folderId}' in parents`;
-      } else {
-        q += ` and ('root' in parents or sharedWithMe = true)`;
-      }
-
-      const res = await drive.files.list({
-        q,
-        pageSize,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-        fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink, parents)',
-        orderBy: 'folder,name',
-      });
-
-      const files = res.data.files || [];
-      const summary = files.map((f) => ({
-        id: f.id,
-        name: f.name,
-        type: f.mimeType === 'application/vnd.google-apps.folder' ? '資料夾 (Folder)' : f.mimeType,
-        sizeBytes: f.size || 'N/A',
-        modifiedTime: f.modifiedTime,
-        link: f.webViewLink,
-      }));
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                currentFolderId: folderId || 'shared-root',
-                itemCount: files.length,
-                nextPageToken: res.data.nextPageToken || null,
-                items: summary,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return this.driveClient.listFolder(args);
     }
 
     if (name === 'gdrive_search') {
-      const rawQuery = String(args?.query || '').trim();
-      const pageSize = Math.min(Number(args?.pageSize) || 20, 100);
-
-      let q = 'trashed = false';
-      if (rawQuery.includes('=') || rawQuery.includes('contains') || rawQuery.includes('in parents')) {
-        q += ` and (${rawQuery})`;
-      } else {
-        const escaped = rawQuery.replace(/['\\]/g, '');
-        q += ` and (name contains '${escaped}' or fullText contains '${escaped}')`;
-      }
-
-      const res = await drive.files.list({
-        q,
-        pageSize,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-        fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, webViewLink)',
-      });
-
-      const files = res.data.files || [];
-      const summary = files.map((f) => ({
-        id: f.id,
-        name: f.name,
-        mimeType: f.mimeType,
-        sizeBytes: f.size || 'N/A',
-        modifiedTime: f.modifiedTime,
-        link: f.webViewLink,
-      }));
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                query: rawQuery,
-                matchCount: files.length,
-                files: summary,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return this.driveClient.search(args);
     }
 
     if (name === 'gdrive_read_file') {
-      const fileId = String(args?.fileId || '').trim();
-      const maxChars = Number(args?.maxChars) || 50000;
-
-      // First retrieve file metadata
-      const meta = await drive.files.get({
-        fileId,
-        supportsAllDrives: true,
-        fields: 'id, name, mimeType, size, modifiedTime',
-      });
-
-      const { name: fileName, mimeType } = meta.data;
-      let textContent = '';
-
-      if (mimeType === 'application/vnd.google-apps.document') {
-        const exported = await drive.files.export(
-          { fileId, mimeType: 'text/plain' },
-          { responseType: 'text' }
-        );
-        textContent = typeof exported.data === 'string' ? exported.data : JSON.stringify(exported.data);
-      } else if (mimeType === 'application/vnd.google-apps.spreadsheet') {
-        const exported = await drive.files.export(
-          { fileId, mimeType: 'text/csv' },
-          { responseType: 'text' }
-        );
-        textContent = typeof exported.data === 'string' ? exported.data : JSON.stringify(exported.data);
-      } else if (mimeType === 'application/vnd.google-apps.presentation') {
-        const exported = await drive.files.export(
-          { fileId, mimeType: 'text/plain' },
-          { responseType: 'text' }
-        );
-        textContent = typeof exported.data === 'string' ? exported.data : JSON.stringify(exported.data);
-      } else {
-        // Download raw media for standard text/code/json/csv files
-        const downloaded = await drive.files.get(
-          { fileId, alt: 'media', supportsAllDrives: true },
-          { responseType: 'text' }
-        );
-        textContent = typeof downloaded.data === 'string' ? downloaded.data : JSON.stringify(downloaded.data);
-      }
-
-      const isTruncated = textContent.length > maxChars;
-      const displayContent = isTruncated
-        ? textContent.slice(0, maxChars) + `\n\n... [內容已截斷，已顯示前 ${maxChars} 字元，共 ${textContent.length} 字元]`
-        : textContent;
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `[Google Drive 檔案: ${fileName} (${mimeType})]\n\n${displayContent}`,
-          },
-        ],
-      };
+      return this.driveClient.readFile(args);
     }
 
     if (name === 'gdrive_get_file_info') {
-      const fileId = String(args?.fileId || '').trim();
-      const meta = await drive.files.get({
-        fileId,
-        supportsAllDrives: true,
-        fields:
-          'id, name, mimeType, size, createdTime, modifiedTime, webViewLink, webContentLink, description, owners, permissions',
-      });
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(meta.data, null, 2),
-          },
-        ],
-      };
+      return this.driveClient.getFileInfo(args);
     }
 
     throw new Error(`未知的工具名稱: ${name}`);
-  } catch (error) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: 'text',
-          text: `[Google Drive 操作失敗] ${error.message || error}`,
-        },
-      ],
-    };
   }
-});
 
-// Run server over stdio
-async function run() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  async handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+
+    const { id, method, params } = msg;
+    const hasId = id !== undefined && id !== null;
+
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+      return null;
+    }
+
+    try {
+      if (method === 'initialize') {
+        return hasId
+          ? {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                protocolVersion: params?.protocolVersion || '2025-03-26',
+                capabilities: { tools: {} },
+                serverInfo: {
+                  name: 'antigravity-google-drive',
+                  version: this.version,
+                },
+              },
+            }
+          : null;
+      }
+
+      if (method === 'ping') {
+        return hasId ? { jsonrpc: '2.0', id, result: {} } : null;
+      }
+
+      if (method === 'tools/list') {
+        return hasId ? { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } } : null;
+      }
+
+      if (method === 'tools/call') {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+        const known = TOOL_DEFINITIONS.some((t) => t.name === toolName);
+        if (!known) {
+          return hasId
+            ? {
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32602, message: `Unknown tool: ${String(toolName || '')}` },
+              }
+            : null;
+        }
+
+        try {
+          const data = await this.callTool(toolName, toolArgs);
+          const text =
+            toolName === 'gdrive_read_file' ? formatReadFileOutput(data) : JSON.stringify(data, null, 2);
+          return hasId
+            ? {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  content: [{ type: 'text', text }],
+                },
+              }
+            : null;
+        } catch (toolErr) {
+          return hasId
+            ? {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: 'text',
+                      text: `[Google Drive 操作失敗] ${toolErr?.message || String(toolErr)}`,
+                    },
+                  ],
+                },
+              }
+            : null;
+        }
+      }
+
+      return hasId
+        ? { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${String(method || '')}` } }
+        : null;
+    } catch (err) {
+      return hasId
+        ? { jsonrpc: '2.0', id, error: { code: -32603, message: err?.message || 'Internal error' } }
+        : null;
+    }
+  }
 }
 
-run().catch((err) => {
-  process.stderr.write(`MCP Server Error: ${err}\n`);
-  process.exit(1);
-});
+/**
+ * 啟動雙模 stdio JSON-RPC 2.0 伺服器（同時相容換行分隔與 Content-Length 封裝）。
+ */
+export function startMcpStdioServer(handler = new GoogleDriveMcpHandler()) {
+  let buffer = Buffer.alloc(0);
+
+  const writeResponse = (res, useContentLength) => {
+    const json = JSON.stringify(res);
+    if (useContentLength) {
+      const byteLen = Buffer.byteLength(json, 'utf8');
+      process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  };
+
+  const dispatchParsed = (rawJson, useContentLength) => {
+    const trimmed = rawJson.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, useContentLength);
+      return;
+    }
+    void handler.handleMessage(parsed).then((res) => {
+      if (res) writeResponse(res, useContentLength);
+    });
+  };
+
+  const drainBuffer = () => {
+    while (buffer.length > 0) {
+      const preview = buffer.subarray(0, Math.min(buffer.length, 32)).toString('utf8');
+      if (/^Content-Length:/i.test(preview)) {
+        const headerEnd = buffer.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return;
+        const headerStr = buffer.subarray(0, headerEnd).toString('utf8');
+        const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
+        const contentLen = match ? Number(match[1]) : 0;
+        const totalLen = headerEnd + 4 + contentLen;
+        if (buffer.length < totalLen) return;
+        const bodyStr = buffer.subarray(headerEnd + 4, totalLen).toString('utf8');
+        buffer = buffer.subarray(totalLen);
+        dispatchParsed(bodyStr, true);
+      } else {
+        const nlIdx = buffer.indexOf(0x0a);
+        if (nlIdx === -1) return;
+        const lineStr = buffer.subarray(0, nlIdx).toString('utf8');
+        buffer = buffer.subarray(nlIdx + 1);
+        dispatchParsed(lineStr, false);
+      }
+    }
+  };
+
+  process.stdin.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    drainBuffer();
+  });
+  process.stdin.on('end', () => process.exit(0));
+}
+
+if (isDirectExecution(import.meta.url)) {
+  startMcpStdioServer();
+}
