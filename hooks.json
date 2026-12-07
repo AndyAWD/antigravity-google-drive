@@ -1,0 +1,16 @@
+{
+  "protect-credentials": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/guard-credentials.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

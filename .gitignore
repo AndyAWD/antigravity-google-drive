@@ -1,5 +1,6 @@
 # Credentials and secrets (NEVER commit to Git)
 credentials.json
+*service-account*.json
 *.key.json
 *.json.key
 
